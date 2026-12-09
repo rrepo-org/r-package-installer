@@ -93,25 +93,65 @@ fn binary_tar_bytes(escaping_link: bool) -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
-fn compress_tar(bytes: &[u8], xz: bool) -> Vec<u8> {
-    if xz {
-        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
-    } else {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
+#[derive(Clone, Copy, Debug)]
+enum Codec {
+    Gzip,
+    Xz,
+    Bzip2,
+    Zstd,
+}
+
+const CODECS: [Codec; 4] = [Codec::Gzip, Codec::Xz, Codec::Bzip2, Codec::Zstd];
+
+impl Codec {
+    /// Offset from the end of a compressed stream to a byte inside its integrity check.
+    fn checksum_offset(self) -> usize {
+        match self {
+            // CRC-32 and size trailer.
+            Codec::Gzip => 8,
+            // Stream footer CRC.
+            Codec::Xz => 9,
+            // Combined stream CRC before the final padding byte.
+            Codec::Bzip2 => 3,
+            // Frame content checksum.
+            Codec::Zstd => 2,
+        }
+    }
+}
+
+fn compress_tar(bytes: &[u8], codec: Codec) -> Vec<u8> {
+    match codec {
+        Codec::Gzip => {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+        Codec::Xz => {
+            let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+        Codec::Bzip2 => {
+            let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+        Codec::Zstd => {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            encoder.include_checksum(true).unwrap();
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
     }
 }
 
 #[test]
 fn detects_binary_contents_independently_of_filename() {
-    for xz in [false, true] {
-        for filename in ["foo.tgz", "foo.zip", "download"] {
+    for codec in CODECS {
+        for filename in ["foo.tgz", "foo.zip", "foo.tar.zst", "download"] {
             let temp = TempDir::new().unwrap();
             let path = temp.path().join(filename);
-            fs::write(&path, compress_tar(&binary_tar_bytes(false), xz)).unwrap();
+            fs::write(&path, compress_tar(&binary_tar_bytes(false), codec)).unwrap();
             let installer = Installer::new(temp.path().join("cache"));
             let library = temp.path().join("library");
             installer
@@ -131,10 +171,10 @@ fn detects_binary_contents_independently_of_filename() {
 
 #[test]
 fn rejects_corrupt_compression_and_preserves_installed_package() {
-    for xz in [false, true] {
-        let good = compress_tar(&binary_tar_bytes(false), xz);
+    for codec in CODECS {
+        let good = compress_tar(&binary_tar_bytes(false), codec);
         let mut corrupt = good.clone();
-        let index = corrupt.len() - if xz { 9 } else { 8 };
+        let index = corrupt.len() - codec.checksum_offset();
         corrupt[index] ^= 0xff;
         for bytes in [
             good[..good.len() - 1].to_vec(),
@@ -151,10 +191,11 @@ fn rejects_corrupt_compression_and_preserves_installed_package() {
             let path = temp.path().join("bad.tgz");
             fs::write(&path, bytes).unwrap();
             let request = binary_request(path.clone(), "foo", "1.0");
-            assert!(matches!(
-                installer.install(&request, &library),
-                Err(r_package_installer::Error::InvalidArchive(_))
-            ));
+            let result = installer.install(&request, &library);
+            assert!(
+                matches!(result, Err(r_package_installer::Error::InvalidArchive(_))),
+                "{codec:?}: {result:?}"
+            );
             assert_eq!(fs::read(library.join("foo/R/value")).unwrap(), b"old");
             // Retry the same key with valid bytes to prove failed preparation left no lock/object.
             fs::write(&path, &good).unwrap();
@@ -167,11 +208,15 @@ fn rejects_corrupt_compression_and_preserves_installed_package() {
 
 #[test]
 fn detected_tar_enforces_links_limits_and_identity() {
-    for xz in [false, true] {
+    for codec in CODECS {
         for case in ["link", "limit", "identity", "version"] {
             let temp = TempDir::new().unwrap();
             let path = temp.path().join("download");
-            fs::write(&path, compress_tar(&binary_tar_bytes(case == "link"), xz)).unwrap();
+            fs::write(
+                &path,
+                compress_tar(&binary_tar_bytes(case == "link"), codec),
+            )
+            .unwrap();
             let mut options = InstallerOptions::default();
             if case == "limit" {
                 options.archive_limits.max_entries = 1;
@@ -192,7 +237,12 @@ fn detected_tar_enforces_links_limits_and_identity() {
 
 #[test]
 fn distinguishes_unsupported_and_truncated_signatures() {
-    for bytes in [b"BZh91".as_slice(), b"\x28\xb5\x2f\xfd", b"not an archive"] {
+    for bytes in [
+        b"BZh0 not bzip2".as_slice(),
+        b"BZx",
+        b"\x28\xb5\x2f\xfe",
+        b"not an archive",
+    ] {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("download");
         fs::write(&path, bytes).unwrap();
@@ -207,6 +257,11 @@ fn distinguishes_unsupported_and_truncated_signatures() {
         b"\x1f",
         b"PK\x03",
         b"PK\x03\x04broken",
+        b"BZ",
+        b"BZh",
+        b"BZh91AY&SY broken",
+        b"\x28\xb5",
+        b"\x28\xb5\x2f\xfd broken",
     ] {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("download");
@@ -220,13 +275,13 @@ fn distinguishes_unsupported_and_truncated_signatures() {
 
 #[test]
 fn compression_trailer_validation_remains_bounded() {
-    for xz in [false, true] {
+    for codec in CODECS {
         let temp = TempDir::new().unwrap();
         let mut tar = binary_tar_bytes(false);
         // Padding after the tar end marker must still count against the read limit.
         tar.resize(2 * 1024 * 1024, 0);
         let path = temp.path().join("download");
-        fs::write(&path, compress_tar(&tar, xz)).unwrap();
+        fs::write(&path, compress_tar(&tar, codec)).unwrap();
         let mut options = InstallerOptions::default();
         options.archive_limits.max_entries = 3;
         options.archive_limits.max_expanded_size = 1024;

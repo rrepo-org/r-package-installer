@@ -7,6 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
 use xz2::read::XzDecoder;
 
@@ -19,6 +20,8 @@ enum BinaryFormat {
     Zip,
     TarGz,
     TarXz,
+    TarBz2,
+    TarZstd,
 }
 
 fn detect_format(path: &Path) -> Result<BinaryFormat> {
@@ -33,6 +36,17 @@ fn detect_format(path: &Path) -> Result<BinaryFormat> {
         (b"PK\x05\x06", BinaryFormat::Zip),
         (b"\x1f\x8b", BinaryFormat::TarGz),
         (b"\xfd7zXZ\0", BinaryFormat::TarXz),
+        // "BZh" followed by the block size digit 1-9.
+        (b"BZh1", BinaryFormat::TarBz2),
+        (b"BZh2", BinaryFormat::TarBz2),
+        (b"BZh3", BinaryFormat::TarBz2),
+        (b"BZh4", BinaryFormat::TarBz2),
+        (b"BZh5", BinaryFormat::TarBz2),
+        (b"BZh6", BinaryFormat::TarBz2),
+        (b"BZh7", BinaryFormat::TarBz2),
+        (b"BZh8", BinaryFormat::TarBz2),
+        (b"BZh9", BinaryFormat::TarBz2),
+        (b"\x28\xb5\x2f\xfd", BinaryFormat::TarZstd),
     ];
     for &(magic, format) in signatures {
         if signature.starts_with(magic) {
@@ -75,7 +89,10 @@ pub(crate) fn extract_binary(
     fs::create_dir_all(destination).at(destination)?;
     match detect_format(&artifact.path)? {
         BinaryFormat::Zip => extract_zip(&artifact.path, destination, expected, limits)?,
-        format @ (BinaryFormat::TarGz | BinaryFormat::TarXz) => {
+        format @ (BinaryFormat::TarGz
+        | BinaryFormat::TarXz
+        | BinaryFormat::TarBz2
+        | BinaryFormat::TarZstd) => {
             extract_tar(&artifact.path, destination, expected, limits, format)?;
         }
     }
@@ -177,6 +194,11 @@ fn tar_archive(path: &Path, limits: &ArchiveLimits, format: BinaryFormat) -> Res
     let decoder: Box<dyn Read> = match format {
         BinaryFormat::TarGz => Box::new(MultiGzDecoder::new(file)),
         BinaryFormat::TarXz => Box::new(XzDecoder::new_multi_decoder(file)),
+        BinaryFormat::TarBz2 => Box::new(MultiBzDecoder::new(file)),
+        BinaryFormat::TarZstd => Box::new(
+            zstd::stream::read::Decoder::new(file)
+                .map_err(|error| Error::InvalidArchive(format!("zstd: {error}")))?,
+        ),
         BinaryFormat::Zip => unreachable!("ZIP uses its own extraction path"),
     };
     let metadata_allowance = (limits.max_entries as u64)
