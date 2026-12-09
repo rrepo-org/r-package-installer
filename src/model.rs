@@ -81,7 +81,7 @@ pub struct ExpectedPackage {
 
 /// A prebuilt R package archive.
 ///
-/// ZIP, gzip-compressed tar, and XZ-compressed tar are detected from file contents.
+/// ZIP and tar compressed with gzip, XZ, bzip2, or zstd are detected from file contents.
 #[derive(Debug, Clone)]
 pub struct BinaryArtifact {
     /// Path to the predownloaded archive.

@@ -10,8 +10,9 @@ artifact; callers may safely schedule independent calls from multiple threads.
 
 ## Boundary
 
-- Binary ZIP, gzip-tar, and XZ-tar archives are detected from their contents,
-  safely extracted, and validated in Rust, regardless of filename extension.
+- Binary ZIP archives and gzip, XZ, bzip2, or zstd compressed tar archives are
+  detected from their contents, safely extracted, and validated in Rust,
+  regardless of filename extension.
 - Source archives are installed by `R CMD INSTALL` into a private cache build
   library. Rust does not reproduce any R source-install behavior.
 - Complete package trees are published into an immutable caller-owned cache.

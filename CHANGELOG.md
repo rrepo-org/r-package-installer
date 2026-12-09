@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- Detect and extract bzip2- and zstd-compressed tar binary archives, which R 4.6
+  allows as `.tar.bz2`, `.tar.zst`, and `.tar.zstd`. As with gzip and XZ, the
+  format comes from the file contents, not the filename extension.
+
 ## 0.2.0 - Unreleased
 
 - Automatically detect ZIP, gzip-tar, and XZ-tar binary archives by magic bytes,
